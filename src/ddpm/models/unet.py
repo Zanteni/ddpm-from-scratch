@@ -1,95 +1,71 @@
-import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from ddpm.nn.conv import Conv2d
-from ddpm.nn.normalization import GroupNorm
-from ddpm.models.embeddings.timestep_mlp import TimestepMLP
-from ddpm.models.blocks.down_block import DownBlock
-from ddpm.models.blocks.up_block import UpBlock
-from ddpm.models.blocks.residual_block import ResidualBlock
+
 from ddpm.models.blocks.attention_block import AttentionBlock
+from ddpm.models.blocks.down_block import DownBlock
+from ddpm.models.blocks.residual_block import ResidualBlock
+from ddpm.models.blocks.up_block import UpBlock
+from ddpm.models.embeddings.timestep_mlp import TimestepMLP
+from ddpm.nn import Backend, ScratchBackend
 
 
 class UNet(nn.Module):
     """
     Full DDPM UNet (Ho et al., 2020): predicts the noise added to an image
-    at a given diffusion timestep. Channel counts follow base_channels *
-    channel_mults across resolution levels (each DownBlock/UpBlock pair
-    halves/doubles spatial resolution). Self-attention is enabled only at
-    the resolution matching attn_resolution (16x16 in the original paper)
-    and always in the middle/bottleneck block, following the paper's
-    finding that attention is most valuable at coarser resolutions where
-    full pairwise attention is both affordable and semantically useful.
+    at a given diffusion timestep.
+
+    Level i works at resolution image_size / 2^i with base_channels *
+    channel_mults[i] channels. DownBlock i processes level i and hands a
+    half-resolution map to level i+1; UpBlock i mirrors it on the way back.
+    Self-attention is enabled in every block whose working resolution is in
+    attn_resolutions (16x16 in the paper), and always in the bottleneck,
+    where full pairwise attention is both affordable and semantically useful.
 
     Skip connections from every DownBlock are collected into one flat list
     and consumed (via .pop, LIFO) by the UpBlocks in reverse order, giving
     the decoder direct access to the fine spatial detail lost during
     downsampling.
+
+    `backend` selects the layer implementations (see ddpm.nn.backends); it
+    changes speed and memory, never the architecture or the parameters.
     """
 
-    def __init__(self, in_channels=3, base_channels=128, channel_mults=(1, 2, 4),
-                 time_emb_dim=512, num_layers=2, num_groups=32,
-                 image_size=32, attn_resolution=16):
+    def __init__(self, in_channels=3, image_size=32, base_channels=128, channel_mults=(1, 2, 4),
+                 time_emb_dim=512, num_layers=2, num_groups=32, num_heads=4,
+                 attn_resolutions=(16,), dropout=0.1, backend: type[Backend] = ScratchBackend):
         super().__init__()
-        self.in_channels = in_channels
-        self.base_channels = base_channels
-        self.channel_mults = channel_mults
-        self.time_emb_dim = time_emb_dim
-        self.num_layers = num_layers
-        self.num_groups = num_groups
-        self.image_size = image_size
-        self.attn_resolution = attn_resolution
+        assert image_size % 2 ** (len(channel_mults) - 1) == 0, \
+            "image_size must be divisible by 2^(len(channel_mults) - 1)"
 
-        self.time_mlp = TimestepMLP(embedding_dim=base_channels, hidden_dim=time_emb_dim, out_dim=time_emb_dim)
-        self.init_conv = Conv2d(in_channels, base_channels, kernel_size=3, padding=1)
+        block_kwargs = dict(time_emb_dim=time_emb_dim, num_groups=num_groups, dropout=dropout, backend=backend)
+        stage_kwargs = dict(block_kwargs, num_layers=num_layers, num_heads=num_heads)
 
-        resolutions = [image_size // (2 ** i) for i in range(len(channel_mults))]
+        self.time_mlp = TimestepMLP(base_channels, time_emb_dim, time_emb_dim, backend=backend)
+        self.init_conv = backend.Conv2d(in_channels, base_channels, kernel_size=3, padding=1)
+
+        resolutions = [image_size // 2 ** i for i in range(len(channel_mults))]
         channels = [base_channels * mult for mult in channel_mults]
+        levels = range(len(channels) - 1)
 
-        self.down_blocks = nn.ModuleList()
-        for i in range(len(channels) - 1):
-            output_resolution = resolutions[i + 1]
-            use_attn = (output_resolution == attn_resolution)
-            self.down_blocks.append(
-                DownBlock(
-                    in_channels=channels[i],
-                    out_channels=channels[i + 1],
-                    time_emb_dim=time_emb_dim,
-                    num_layers=num_layers,
-                    use_attention=use_attn,
-                    num_groups=num_groups,
-                )
-            )
+        self.down_blocks = nn.ModuleList([
+            DownBlock(channels[i], channels[i + 1],
+                      use_attention=resolutions[i] in attn_resolutions, **stage_kwargs)
+            for i in levels
+        ])
 
-        mid_channel = channels[-1]
-        self.mid_block1 = ResidualBlock(
-            in_channels=mid_channel, out_channels=mid_channel,
-            time_emb_dim=time_emb_dim, num_groups=num_groups,
-        )
-        self.mid_attn = AttentionBlock(channels=mid_channel, num_groups=num_groups)
-        self.mid_block2 = ResidualBlock(
-            in_channels=mid_channel, out_channels=mid_channel,
-            time_emb_dim=time_emb_dim, num_groups=num_groups,
-        )
+        mid = channels[-1]
+        self.mid_block1 = ResidualBlock(mid, mid, **block_kwargs)
+        self.mid_attn = AttentionBlock(mid, num_heads=num_heads, num_groups=num_groups, backend=backend)
+        self.mid_block2 = ResidualBlock(mid, mid, **block_kwargs)
 
-        self.up_blocks = nn.ModuleList()
-        for i in reversed(range(len(channels) - 1)):
-            output_resolution = resolutions[i]
-            use_attn = (output_resolution == attn_resolution)
-            self.up_blocks.append(
-                UpBlock(
-                    in_channels=channels[i + 1],
-                    out_channels=channels[i],
-                    skip_channels=channels[i + 1],
-                    time_emb_dim=time_emb_dim,
-                    num_layers=num_layers,
-                    use_attention=use_attn,
-                    num_groups=num_groups,
-                )
-            )
+        self.up_blocks = nn.ModuleList([
+            UpBlock(channels[i + 1], channels[i], skip_channels=channels[i + 1],
+                    use_attention=resolutions[i] in attn_resolutions, **stage_kwargs)
+            for i in reversed(levels)
+        ])
 
-        self.final_norm = GroupNorm(num_groups=num_groups, num_channels=base_channels)
-        self.final_conv = Conv2d(base_channels, in_channels, kernel_size=3, padding=1)
+        self.final_norm = backend.GroupNorm(num_groups=num_groups, num_channels=base_channels)
+        self.final_conv = backend.Conv2d(base_channels, in_channels, kernel_size=3, padding=1)
 
     def forward(self, x, t):
         t_emb = self.time_mlp(t)
@@ -107,8 +83,4 @@ class UNet(nn.Module):
         for up_block in self.up_blocks:
             x = up_block(x, t_emb, skip_connections)
 
-        x = self.final_norm(x)
-        x = F.silu(x)
-        x = self.final_conv(x)
-
-        return x
+        return self.final_conv(F.silu(self.final_norm(x)))

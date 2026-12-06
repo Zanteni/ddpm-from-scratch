@@ -1,5 +1,7 @@
 import torch.nn as nn
-from ddpm.nn.conv import Conv2d
+import torch.nn.functional as F
+
+from ddpm.nn import Backend, ScratchBackend
 
 
 class Upsample(nn.Module):
@@ -10,12 +12,9 @@ class Upsample(nn.Module):
     the network refine the upsampled result. Channel count is unchanged.
     """
 
-    def __init__(self, channels):
+    def __init__(self, channels, backend: type[Backend] = ScratchBackend):
         super().__init__()
-        self.upsample = nn.Upsample(scale_factor=2, mode="nearest")
-        self.conv = Conv2d(channels, channels, kernel_size=3, padding=1)
+        self.conv = backend.Conv2d(channels, channels, kernel_size=3, padding=1)
 
     def forward(self, x):
-        x = self.upsample(x)
-        x = self.conv(x)
-        return x
+        return self.conv(F.interpolate(x, scale_factor=2, mode="nearest"))

@@ -111,37 +111,57 @@ Custom neural network layers:
 - Linear
 - Group Normalization
 - Dropout
-- Sequential Container
 - Multi-Head Self-Attention
 
 ---
 
-## Training Utilities
+## Training & Engineering
 
-- CIFAR-10 Dataset Loader
-- Image Transformations
-- AdamW Optimizer
-- Cosine Annealing Scheduler
-- Checkpoint Saving & Loading
-- Resume Training
-- Random Seed Utilities
+- Config-driven experiments (one YAML per run, CLI overrides)
+- Weights & Biases logging: loss, LR, grad norm, throughput, sample grids, final model artifact
+- Exponential Moving Average (EMA) weights for sampling
+- Mixed precision (fp16 / bf16) and multi-GPU training (DDP via `torchrun`)
+- Step-based checkpointing with exact resume (including the W&B run)
+- FID evaluation script
+- Pluggable layer backends: the from-scratch layers, or `torch.nn` for fast training
 
 ---
 
 ## Testing
 
-Every important component is accompanied by dedicated unit tests.
+Every important component is accompanied by dedicated unit tests,
+including a check that the from-scratch layers compute exactly what
+`torch.nn` computes.
 
-The project includes tests for:
+---
 
-- Neural network modules
-- Diffusion process
-- Sampling
-- Schedules
-- Time embeddings
-- Residual blocks
-- U-Net
-- Checkpointing
+# Design
+
+The code is organized so that each choice an experiment makes is a
+**polymorphic component selected by name in the config**, not an `if/else`
+branch inside the code:
+
+| Config key | Registry | Implementations |
+|---|---|---|
+| `model.backend` | `ddpm.nn.BACKENDS` | `scratch` (hand-written layers), `torch` (`torch.nn`) |
+| `diffusion.schedule` | `ddpm.diffusion.SCHEDULES` | `linear`, `cosine` |
+| `data.name` | `ddpm.datasets.DATASETS` | `celeba`, `cifar10`, `image_folder` |
+
+Adding a new variant (a schedule, a dataset) means writing one class or
+function and decorating it with `@REGISTRY.register("name")`; no caller changes.
+
+**Layer backends.** Every block builds its layers through a backend
+(`backend.Conv2d(...)`, `backend.GroupNorm(...)`), an abstract factory. The
+`scratch` backend uses the layers in `src/ddpm/nn/` written from first
+principles (im2col convolution, manual GroupNorm and attention). The `torch`
+backend uses `torch.nn`'s own layers and fused attention. At 64×64 the
+scratch Conv2d materializes an `(B, C·k·k, H·W)` patch tensor per layer, so
+training uses `torch`. Note that checkpoints are tied to the backend they
+were trained with (parameter names differ).
+
+**Diffusion.** `GaussianDiffusion` owns all schedule constants as buffers
+and exposes `q_sample` (forward process), `training_loss` (Eq. 14),
+`p_sample` and `sample` (Algorithm 2).
 
 ---
 
@@ -149,55 +169,31 @@ The project includes tests for:
 
 ```
 ddpm-from-scratch/
-│
 ├── configs/
-│
-├── data/
-│
+│   ├── celeba64.yaml          # main experiment: CelebA 64x64
+│   ├── cifar10.yaml           # original baseline: CIFAR-10 32x32
+│   └── smoke.yaml             # tiny CPU run to check the pipeline
 ├── notebooks/
-│
+│   └── kaggle_train.ipynb     # launcher for Kaggle 2x T4
 ├── scripts/
-│   ├── train.py
-│   └── sample.py
-│
-├── src/
-│   └── ddpm/
-│       ├── datasets/
-│       ├── diffusion/
-│       ├── models/
-│       ├── nn/
-│       ├── trainers/
-│       └── utils/
-│
-├── tests/
-│
-├── assets/
-│   ├── generated_samples.png
-│   └── architecture.png
-│
-├── requirements.txt
-├── pyproject.toml
-└── README.md
+│   ├── train.py               # train from a config
+│   ├── sample.py              # sample grid from a checkpoint
+│   └── evaluate.py            # FID of a checkpoint, logged to W&B
+├── src/ddpm/
+│   ├── config.py              # typed experiment config
+│   ├── registry.py            # name -> implementation lookup
+│   ├── distributed.py         # torchrun / DDP context
+│   ├── inference.py           # rebuild model from checkpoint, generate
+│   ├── datasets/              # dataset registry, image folder loader
+│   ├── diffusion/             # noise schedules, GaussianDiffusion
+│   ├── models/                # U-Net, blocks, time embeddings
+│   ├── nn/                    # from-scratch layers + backends
+│   ├── training/              # Trainer, EMA, checkpoints
+│   ├── evaluation/            # FID
+│   └── utils/                 # seeding
+├── tests/                     # mirrors src/ddpm
+└── assets/
 ```
-
----
-
-# Project Organization
-
-The repository is organized into independent modules to make every component easy to study, test, and extend.
-
-| Folder | Description |
-|---------|-------------|
-| `datasets/` | CIFAR-10 loader and preprocessing |
-| `diffusion/` | Forward process, reverse process, sampler, schedules, losses |
-| `models/` | U-Net, embeddings, residual blocks, attention |
-| `nn/` | Custom neural network building blocks |
-| `trainers/` | DDPM training loop |
-| `utils/` | Checkpointing, metrics, utilities |
-| `tests/` | Unit tests for every module |
-| `scripts/` | Training and sampling entry points |
-
-The modular design makes it straightforward to understand each individual component without navigating a monolithic implementation.
 
 # Mathematical Background
 
@@ -240,7 +236,7 @@ $x_t=\sqrt{\bar{\alpha}_t}x_0+\sqrt{1-\bar{\alpha}_t}\epsilon,\qquad
 This closed-form equation is implemented in
 
 ```
-src/ddpm/diffusion/forward_process.py
+src/ddpm/diffusion/gaussian_diffusion.py  (GaussianDiffusion.q_sample)
 ```
 
 ---
@@ -270,7 +266,7 @@ $p_\theta(x_{t-1}|x_t)$
 implemented in
 
 ```
-src/ddpm/diffusion/reverse_process.py
+src/ddpm/diffusion/gaussian_diffusion.py  (GaussianDiffusion.p_sample)
 ```
 
 ---
@@ -321,71 +317,93 @@ src/ddpm/models/unet.py
 
 # Installation
 
-Clone the repository
-
 ```bash
 git clone https://github.com/Zanteni/ddpm-from-scratch.git
 cd ddpm-from-scratch
+pip install -e ".[dev]"
+wandb login
 ```
 
 ---
 
-## Method 1 — Install dependencies
+# Dataset: CelebA 64×64
+
+The main experiment trains on [CelebA](https://www.kaggle.com/datasets/jessicali9530/celeba-dataset)
+(~200k aligned celebrity faces, center-cropped to 140px and resized to 64×64).
+Faces at 64×64 show far more of what the model has (or hasn't) learned than
+CIFAR-10's 32×32 thumbnails.
 
 ```bash
-pip install -r requirements.txt
+# needs a Kaggle API token: https://www.kaggle.com/docs/api
+kaggle datasets download jessicali9530/celeba-dataset -p data/celeba --unzip
 ```
 
----
-
-## Method 2 — Editable installation
-
-```bash
-pip install -e .
-```
-
-This allows the package to be imported directly from anywhere on your machine while automatically reflecting local code changes.
+On Kaggle, add the dataset as notebook input instead (see `notebooks/kaggle_train.ipynb`).
 
 ---
 
 # Training
 
-The main training script is
-
 ```bash
-python scripts/train.py
+# single GPU
+python scripts/train.py --config configs/celeba64.yaml
+
+# multi-GPU (e.g. Kaggle 2x T4)
+torchrun --nproc_per_node=2 scripts/train.py --config configs/celeba64.yaml
+
+# any config value can be overridden
+python scripts/train.py --config configs/celeba64.yaml training.batch_size=16 model.backend=scratch
+
+# resume (the W&B run continues too)
+python scripts/train.py --config configs/celeba64.yaml training.resume=outputs/celeba64/checkpoints/latest.pt
+
+# check the whole pipeline on CPU in about a minute, no W&B
+python scripts/train.py --config configs/smoke.yaml data.root=path/to/any/images
 ```
 
-The training loop follows **Algorithm 1** from the original DDPM paper.
+The training loop follows **Algorithm 1** of the paper: sample an image, a
+timestep and Gaussian noise, noise the image, predict the noise with the
+U-Net, and minimize the MSE.
 
-During each iteration the algorithm
+## Weights & Biases
 
-1. samples an image
-2. samples a random timestep
-3. adds Gaussian noise
-4. predicts the added noise with the U-Net
-5. computes the MSE loss
-6. updates the model parameters using AdamW
+Everything is logged to the `ddpm-from-scratch` project, one run per training
+job, so runs can be compared side by side:
 
-Checkpointing allows interrupted training sessions to resume seamlessly.
+| Key | What |
+|---|---|
+| `train/loss`, `train/grad_norm`, `train/lr` | optimization |
+| `train/images_per_sec`, `train/epoch` | throughput / progress |
+| `samples` | grid of EMA samples every `sample_every` steps |
+| config, `model/parameters` | full experiment config and model size |
+| model artifact | final checkpoint (`wandb.log_model`) |
+| `eval/fid` | from `scripts/evaluate.py` |
+
+Use `wandb.mode=offline` to log locally and `wandb sync` later, or
+`wandb.mode=disabled` to turn logging off.
 
 ---
 
-# Sampling
-
-Once training is complete, new images can be generated using
+# Sampling & Evaluation
 
 ```bash
-python scripts/sample.py
+python scripts/sample.py --checkpoint outputs/celeba64/checkpoints/final.pt --num-images 64
+python scripts/evaluate.py --checkpoint outputs/celeba64/checkpoints/final.pt --num-images 10000
 ```
 
-Sampling starts from pure Gaussian noise and iteratively applies the learned reverse diffusion process until a clean image is obtained.
+Checkpoints embed their config, so no architecture flags are needed.
+Sampling uses the EMA weights by default (`--no-ema` for the raw weights).
+Compare FID only between runs evaluated with the same `--num-images`.
 
 ---
 
 # Training Configuration
 
-The model was trained on **CIFAR-10** using the following configuration.
+## CIFAR-10 (v0.1, original run)
+
+The first model was trained on **CIFAR-10** using the following configuration
+(before the refactor: no EMA, no mixed precision, attention placed at 32×32
+in the encoder by a bug since fixed).
 
 | Hyperparameter | Value |
 |----------------|------:|
@@ -406,6 +424,23 @@ The model was trained on **CIFAR-10** using the following configuration.
 | Epochs Trained | 20 |
 | Hardware | Kaggle GPU T4 ×2 |
 | Training Duration | ~6h 8min |
+
+## CelebA 64×64 (v0.2, `configs/celeba64.yaml`)
+
+| Hyperparameter | Value |
+|----------------|------:|
+| Image Size | 64 × 64 |
+| Channel Multipliers | (1, 1, 2, 4) → levels at 64, 32, 16, 8 px |
+| Base Channels / Time Embedding | 128 / 512 |
+| Attention Resolution | 16 × 16 + bottleneck |
+| Total Parameters | ~40.9M |
+| Global Batch Size | 64 (32 per GPU × 2) |
+| Optimizer | AdamW, lr 2e-4, 1k warmup steps, grad clip 1.0 |
+| EMA Decay | 0.9995 |
+| Precision | fp16 |
+| Steps | 150k |
+
+Results will be added once training completes.
 
 ---
 
@@ -479,24 +514,17 @@ most of the remaining gap.
 
 # Testing
 
-Reliability was an important part of this project.
+```bash
+pytest              # fast unit + integration tests (~20 s, CPU)
+pytest -m slow      # also downloads CIFAR-10 and InceptionV3 weights
+```
 
-Rather than assuming every component worked correctly, each major module was implemented alongside dedicated unit tests.
-
-The project currently includes tests for
-
-- Neural network layers
-- Time embeddings
-- Residual blocks
-- Attention blocks
-- U-Net
-- Diffusion schedules
-- Forward diffusion process
-- Reverse diffusion process
-- Sampling
-- Checkpoint saving and loading
-
-The objective is to ensure that every module behaves correctly before being integrated into the complete DDPM pipeline.
+Beyond per-module tests (layers, blocks, U-Net, schedules, diffusion,
+dataset, config, EMA, checkpoints), `tests/nn/test_backends.py` copies
+weights between the scratch and `torch` backends and checks that every
+layer, and the full U-Net, produce the same outputs, and
+`tests/training/test_trainer.py` runs the real Trainer end to end,
+including resume and reloading for inference.
 
 ---
 
@@ -506,16 +534,11 @@ This repository is intended to evolve as I continue learning about diffusion mod
 
 Planned improvements include
 
-- Exponential Moving Average (EMA)
-- Cosine Noise Schedule
-- Mixed Precision Training
-- Hugging Face Accelerate
-- Weights & Biases integration
 - DDIM sampling
 - Classifier-Free Guidance (CFG)
 - Latent Diffusion Models
 - Stable Diffusion
-- Training on larger and more diverse datasets
+- Higher resolutions (128×128 and beyond)
 
 The long-term goal is to progressively build more advanced diffusion architectures while maintaining the same philosophy of understanding every component through implementation.
 

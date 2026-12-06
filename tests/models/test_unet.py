@@ -5,7 +5,7 @@ from ddpm.models.unet import UNet
 def test_output_shape_matches_input():
     B, C, H, W = 2, 3, 32, 32
     model = UNet(in_channels=C, base_channels=32, channel_mults=(1, 2, 4),
-                 time_emb_dim=128, num_layers=2, num_groups=8, image_size=H, attn_resolution=16)
+                 time_emb_dim=128, num_layers=2, num_groups=8, image_size=H, attn_resolutions=(16,))
     x = torch.randn(B, C, H, W)
     t = torch.randint(0, 1000, (B,))
 
@@ -20,7 +20,7 @@ def test_output_shape_matches_input():
 def test_different_timesteps_give_different_outputs():
     B, C, H, W = 1, 3, 32, 32
     model = UNet(in_channels=C, base_channels=32, channel_mults=(1, 2, 4),
-                 time_emb_dim=128, num_layers=2, num_groups=8, image_size=H, attn_resolution=16)
+                 time_emb_dim=128, num_layers=2, num_groups=8, image_size=H, attn_resolutions=(16,))
     x = torch.randn(B, C, H, W)
     t1 = torch.tensor([10])
     t2 = torch.tensor([900])
@@ -35,7 +35,7 @@ def test_different_timesteps_give_different_outputs():
 def test_gradients_flow_through_entire_network():
     B, C, H, W = 2, 3, 32, 32
     model = UNet(in_channels=C, base_channels=32, channel_mults=(1, 2, 4),
-                 time_emb_dim=128, num_layers=2, num_groups=8, image_size=H, attn_resolution=16)
+                 time_emb_dim=128, num_layers=2, num_groups=8, image_size=H, attn_resolutions=(16,))
     x = torch.randn(B, C, H, W, requires_grad=True)
     t = torch.randint(0, 1000, (B,))
 
@@ -58,7 +58,7 @@ def test_parameter_count_reasonable():
     # Sanity check: total parameter count should be substantial (this is a
     # real conv net) but not absurd for the small test config we're using.
     model = UNet(in_channels=3, base_channels=32, channel_mults=(1, 2, 4),
-                 time_emb_dim=128, num_layers=2, num_groups=8, image_size=32, attn_resolution=16)
+                 time_emb_dim=128, num_layers=2, num_groups=8, image_size=32, attn_resolutions=(16,))
     num_params = sum(p.numel() for p in model.parameters())
     print(f"Total parameters: {num_params:,}")
     assert num_params > 100_000, "Suspiciously few parameters for a UNet"

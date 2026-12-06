@@ -1,8 +1,10 @@
 import torch
 import torch.nn as nn
-from ddpm.models.blocks.residual_block import ResidualBlock
+
 from ddpm.models.blocks.attention_block import AttentionBlock
+from ddpm.models.blocks.residual_block import ResidualBlock
 from ddpm.models.blocks.upsample import Upsample
+from ddpm.nn import Backend, ScratchBackend
 
 
 class UpBlock(nn.Module):
@@ -21,18 +23,11 @@ class UpBlock(nn.Module):
     back up.
     """
 
-    def __init__(self, in_channels, out_channels, skip_channels, time_emb_dim,
-                 num_layers=2, use_attention=False, num_groups=32):
+    def __init__(self, in_channels, out_channels, skip_channels, time_emb_dim, num_layers=2,
+                 use_attention=False, num_groups=32, num_heads=4, dropout=0.1,
+                 backend: type[Backend] = ScratchBackend):
         super().__init__()
-        self.in_channels = in_channels
-        self.out_channels = out_channels
-        self.skip_channels = skip_channels
-        self.time_emb_dim = time_emb_dim
-        self.num_layers = num_layers
-        self.use_attention = use_attention
-        self.num_groups = num_groups
-
-        self.upsample = Upsample(channels=in_channels)
+        self.upsample = Upsample(in_channels, backend=backend)
 
         # Every layer's resblock sees a concatenated input (x + skip), not
         # just the first one — unlike DownBlock, where only the first
@@ -43,27 +38,20 @@ class UpBlock(nn.Module):
                 out_channels=out_channels,
                 time_emb_dim=time_emb_dim,
                 num_groups=num_groups,
+                dropout=dropout,
+                backend=backend,
             )
             for i in range(num_layers)
         ])
-
-        if self.use_attention:
-            self.attn_blocks = nn.ModuleList([
-                AttentionBlock(channels=out_channels, num_groups=num_groups)
-                for _ in range(num_layers)
-            ])
-        else:
-            self.attn_blocks = nn.ModuleList([
-                nn.Identity() for _ in range(num_layers)
-            ])
+        self.attn_blocks = nn.ModuleList([
+            AttentionBlock(out_channels, num_heads=num_heads, num_groups=num_groups, backend=backend)
+            if use_attention else nn.Identity()
+            for _ in range(num_layers)
+        ])
 
     def forward(self, x, t_emb, skip_connections):
         x = self.upsample(x)
-
         for res_block, attn_block in zip(self.res_blocks, self.attn_blocks):
-            skip = skip_connections.pop()
-            x = torch.cat([x, skip], dim=1)  # concatenate along the channel dim
-            x = res_block(x, t_emb)
-            x = attn_block(x)
-
+            x = torch.cat([x, skip_connections.pop()], dim=1)  # concatenate along channels
+            x = attn_block(res_block(x, t_emb))
         return x

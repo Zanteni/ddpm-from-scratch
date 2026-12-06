@@ -1,20 +1,21 @@
 """
 Reproducibility helper. torch, numpy, and Python's random module each keep
-their own independent random state, so all three need seeding separately
-to get fully reproducible results. The cudnn flags additionally disable
-some GPU-side non-determinism that persists even after seeding.
+their own independent random state, so all three need seeding separately.
+Each distributed rank gets a different seed (seed + rank) so the GPUs don't
+draw identical noise and timesteps.
+
+cudnn is left in benchmark mode: bit-exact GPU determinism costs a large
+share of training speed, and diffusion training doesn't need it.
 """
 
-import torch
-import numpy as np
 import random
+
+import numpy as np
+import torch
 
 
 def set_seed(seed):
-    torch.manual_seed(seed)
-    np.random.seed(seed)
     random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False

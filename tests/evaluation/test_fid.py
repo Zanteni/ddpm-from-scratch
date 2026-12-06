@@ -1,6 +1,5 @@
 import torch
-import numpy as np
-from ddpm.utils.metrics import compute_fid
+from ddpm.evaluation import compute_fid
 
 
 def test_fid_is_near_zero_for_identical_distributions():

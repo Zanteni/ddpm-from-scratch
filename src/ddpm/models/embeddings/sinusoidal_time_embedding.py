@@ -9,9 +9,11 @@ embeddings map each integer t to a vector where nearby timesteps produce
 similar vectors, and each frequency band lets the network extract different
 resolutions of "how far along in the noising process are we."
 """
-import math 
+import math
 import torch
 import torch.nn as nn
+
+
 class SinusoidalTimeEmbedding(nn.Module):
     def __init__(self, dim: int, base: int = 10000):
         super().__init__()

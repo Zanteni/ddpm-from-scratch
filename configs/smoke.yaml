@@ -1,0 +1,35 @@
+# Tiny end-to-end run (CPU, ~1 min) to check the pipeline before a real run:
+#   python scripts/train.py --config configs/smoke.yaml data.root=path/to/any/images
+
+data:
+  name: image_folder
+  root: data/smoke
+  image_size: 16
+  num_workers: 0
+
+model:
+  backend: torch
+  base_channels: 16
+  channel_mults: [1, 2]
+  time_emb_dim: 64
+  num_layers: 1
+  num_groups: 4
+  attn_resolutions: [8]
+
+diffusion:
+  timesteps: 50
+
+training:
+  batch_size: 4
+  warmup_steps: 5
+  max_steps: 20
+  mixed_precision: "no"
+  output_dir: outputs/smoke
+  log_every: 5
+  sample_every: 10
+  num_samples: 4
+  checkpoint_every: 10
+
+wandb:
+  mode: disabled
+  log_model: false

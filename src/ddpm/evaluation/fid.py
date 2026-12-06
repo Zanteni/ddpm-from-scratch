@@ -21,7 +21,6 @@ from scipy.linalg import sqrtm
 import torch
 import torch.nn.functional as F
 from torchvision.models import inception_v3, Inception_V3_Weights
-from ddpm.datasets.transforms import unnormalize_to_zero_to_one
 
 
 def compute_fid(real_features, fake_features):
@@ -32,8 +31,8 @@ def compute_fid(real_features, fake_features):
     Returns:
         A single float: the FID score (0 = identical distributions).
     """
-    real_features = real_features.numpy()
-    fake_features = fake_features.numpy()
+    real_features = real_features.double().numpy()
+    fake_features = fake_features.double().numpy()
 
     mean_r = np.mean(real_features, axis=0)
     mean_f = np.mean(fake_features, axis=0)
@@ -65,21 +64,15 @@ def load_inception_model(device="cpu"):
     return model
 
 
-def get_inception_features(images, model, device="cpu"):
+@torch.no_grad()
+def get_inception_features(images, model):
     """
     Args:
-        images: (N, 3, H, W), values in [-1, 1] (DDPM's normalization)
+        images: (N, 3, H, W), values in [0, 1], on the same device as model
     Returns:
-        (N, 2048) feature tensor
+        (N, 2048) feature tensor, on the CPU
     """
-    images_01 = unnormalize_to_zero_to_one(images)
-    images_resized = F.interpolate(images_01, size=(299, 299), mode="bilinear", align_corners=False)
-
-    mean = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
-    std = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
-    images_normalized = (images_resized - mean) / std
-
-    with torch.no_grad():
-        features = model(images_normalized)
-
-    return features
+    images = F.interpolate(images, size=(299, 299), mode="bilinear", align_corners=False)
+    mean = images.new_tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+    std = images.new_tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+    return model((images - mean) / std).cpu()

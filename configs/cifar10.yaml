@@ -1,0 +1,43 @@
+# DDPM on CIFAR-10, 32x32: the original experiment, kept as a baseline.
+#   python scripts/train.py --config configs/cifar10.yaml
+
+data:
+  name: cifar10
+  root: data/cifar10            # downloaded automatically by torchvision
+  image_size: 32
+  num_workers: 4
+
+model:
+  backend: torch
+  base_channels: 128
+  channel_mults: [1, 2, 4]      # levels at 32, 16, 8 px
+  time_emb_dim: 512
+  num_layers: 2
+  num_groups: 32
+  num_heads: 4
+  attn_resolutions: [16]
+  dropout: 0.1                  # as in the paper for CIFAR-10
+
+diffusion:
+  timesteps: 1000
+  schedule: linear
+  schedule_kwargs: {beta_start: 1.0e-4, beta_end: 0.02}
+
+training:
+  seed: 42
+  batch_size: 64
+  lr: 2.0e-4
+  warmup_steps: 1000
+  max_steps: 100000
+  grad_clip: 1.0
+  ema_decay: 0.9995
+  mixed_precision: fp16
+  output_dir: outputs/cifar10
+  log_every: 100
+  sample_every: 5000
+  num_samples: 64
+  checkpoint_every: 2500
+
+wandb:
+  project: ddpm-from-scratch
+  tags: [cifar10, 32px]

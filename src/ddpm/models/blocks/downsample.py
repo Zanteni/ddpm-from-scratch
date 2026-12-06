@@ -1,5 +1,6 @@
 import torch.nn as nn
-from ddpm.nn.conv import Conv2d
+
+from ddpm.nn import Backend, ScratchBackend
 
 
 class Downsample(nn.Module):
@@ -10,10 +11,9 @@ class Downsample(nn.Module):
     only job is shrinking H and W.
     """
 
-    def __init__(self, channels):
+    def __init__(self, channels, backend: type[Backend] = ScratchBackend):
         super().__init__()
-        self.channels = channels
-        self.conv = Conv2d(in_channels=channels, out_channels=channels, kernel_size=3, stride=2, padding=1)
+        self.conv = backend.Conv2d(channels, channels, kernel_size=3, stride=2, padding=1)
 
     def forward(self, x):
         return self.conv(x)

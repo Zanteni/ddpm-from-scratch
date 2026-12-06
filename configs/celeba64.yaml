@@ -1,0 +1,44 @@
+# DDPM on CelebA, 64x64.  Kaggle dataset: jessicali9530/celeba-dataset
+# Sized for Kaggle's 2x T4 (16 GB each, fp16):
+#   torchrun --nproc_per_node=2 scripts/train.py --config configs/celeba64.yaml
+
+data:
+  name: celeba
+  root: data/celeba/img_align_celeba/img_align_celeba
+  image_size: 64
+  num_workers: 2                # per GPU process; Kaggle has 4 CPUs for 2 processes
+
+model:
+  backend: torch
+  base_channels: 128
+  channel_mults: [1, 1, 2, 4]   # levels at 64, 32, 16, 8 px
+  time_emb_dim: 512
+  num_layers: 2
+  num_groups: 32
+  num_heads: 4
+  attn_resolutions: [16]
+  dropout: 0.0                  # 200k images: no need to regularize
+
+diffusion:
+  timesteps: 1000
+  schedule: linear
+  schedule_kwargs: {beta_start: 1.0e-4, beta_end: 0.02}
+
+training:
+  seed: 42
+  batch_size: 32                # per GPU -> global batch 64 on 2 GPUs
+  lr: 2.0e-4
+  warmup_steps: 1000
+  max_steps: 150000
+  grad_clip: 1.0
+  ema_decay: 0.9995
+  mixed_precision: fp16         # T4 has no bf16
+  output_dir: outputs/celeba64
+  log_every: 100
+  sample_every: 5000
+  num_samples: 64
+  checkpoint_every: 2500
+
+wandb:
+  project: ddpm-from-scratch
+  tags: [celeba, 64px]

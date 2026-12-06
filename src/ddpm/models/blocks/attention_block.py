@@ -1,6 +1,6 @@
 import torch.nn as nn
-from ddpm.nn.normalization import GroupNorm
-from ddpm.nn.attention import MultiHeadAttention
+
+from ddpm.nn import Backend, ScratchBackend
 
 
 class AttentionBlock(nn.Module):
@@ -13,21 +13,10 @@ class AttentionBlock(nn.Module):
     convolutional features when attention adds nothing.
     """
 
-    def __init__(self, channels, num_heads=4, num_groups=32):
+    def __init__(self, channels, num_heads=4, num_groups=32, backend: type[Backend] = ScratchBackend):
         super().__init__()
-        self.channels = channels
-        self.num_heads = num_heads
-        self.num_groups = num_groups
-
-        self.norm = GroupNorm(num_channels=channels, num_groups=num_groups)
-        self.attn = MultiHeadAttention(channels=channels, num_heads=num_heads)
+        self.norm = backend.GroupNorm(num_channels=channels, num_groups=num_groups)
+        self.attn = backend.Attention(channels=channels, num_heads=num_heads)
 
     def forward(self, x):
-        assert x.ndim == 3 or x.ndim == 4, f"the input should be a 3D or 4D. got {x.ndim}."
-        if x.ndim == 3:
-            x = x.unsqueeze(0)
-
-        residual = x
-        x = self.norm(x)
-        x = self.attn(x)
-        return x + residual
+        return x + self.attn(self.norm(x))
